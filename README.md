@@ -167,7 +167,11 @@ has a test that fails without the handling.
    upload is the `5.2.19` backport while the current release is `6.1.3`;
    SQLAlchemy alternates 2.1.x and 2.0.x. Taking the first entry pins an old
    line. The highest stable version is chosen instead.
-7. **PyPI names are normalised (PEP 503)**, so `camelot_py`, `Camelot.Py` and
+7. **Scoped names encode differently per API.** The npm registry takes
+   `@scope%2Fname`; jsDelivr's data API returns 400 for that and needs the raw
+   slash. This one was caught in use: `npm_versions` on `@testing-library/dom`
+   failed, and `npm_compat` silently dropped its fix suggestion.
+8. **PyPI names are normalised (PEP 503)**, so `camelot_py`, `Camelot.Py` and
    `camelot-py` all resolve.
 
 ## Tests
@@ -176,7 +180,7 @@ has a test that fails without the handling.
 npm test
 ```
 
-55 checks against the **live** cdnjs, npm, jsDelivr and PyPI APIs —
+58 checks against the **live** cdnjs, npm, jsDelivr and PyPI APIs —
 protocol handshake, all nine tools, every trap above, error handling, routing
 and CORS. No mocks, so an
 upstream API change surfaces in the test run rather than in production. The
@@ -191,7 +195,8 @@ stop stripping comments before scanning imports and two fail; take the RSS
 feed's first entry and the Django check fails with `ours=5.2.19 pypi=6.1.3`;
 drop npm's search fallback and three fail; stop hiding npm prereleases and two
 fail; map `three` to `/+esm` instead of the pinned module build and one fails;
-narrow the extras filter and one fails.
+narrow the extras filter and one fails; encode scoped names for jsDelivr
+the registry's way and three fail.
 
 That mattered: the first version of this suite **passed** when the sort was
 deleted, because the check was reading `versions[0]` — which is newest anyway,

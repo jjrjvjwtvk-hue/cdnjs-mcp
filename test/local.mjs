@@ -215,6 +215,17 @@ console.log("NPM GOTCHA 4 — jsDelivr files with bare imports");
     t.includes('"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js"'));
 }
 
+console.log("NPM GOTCHA 5 — scoped names on jsDelivr");
+{
+  // "@scope%2Fname" works on the registry but 400s on jsDelivr's data API.
+  const v = await tool("npm_versions", { name: "@testing-library/dom", range: "^10.0.0", limit: 2 });
+  check("scoped npm_versions works", !v.json?.result?.isError && /Highest version satisfying "\^10\.0\.0": 10\./.test(text(v)), text(v).slice(0, 120));
+  const c = await tool("npm_compat", { packages: ["@testing-library/react@16.3.3", "react@19.3.1", "react-dom@19.3.1"] });
+  check("scoped missing peer gets a fix suggestion", /needs @testing-library\/dom \^10\.0\.0\. Highest that fits: 10\./.test(text(c)), text(c));
+  const f = await tool("jsdelivr_files", { name: "@react-three/fiber", version: "9.8.2", filter: "package.json" });
+  check("scoped jsdelivr_files works", !f.json?.result?.isError && text(f).includes("cdn.jsdelivr.net/npm/@react-three/fiber@9.8.2/package.json"), text(f).slice(0, 120));
+}
+
 console.log("bareImports / splitSpecifier units");
 {
   const { bareImports, splitSpecifier } = await import("../src/npm.js");

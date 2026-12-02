@@ -23,6 +23,10 @@
 //      three/examples/jsm/controls/OrbitControls.js imports from 'three', which
 //      a browser cannot resolve without an import map. jsdelivr_files reads
 //      small result sets and says which bare imports need mapping.
+//   5. Scoped names encode DIFFERENTLY per API. The npm registry takes
+//      "@scope%2Fname"; jsDelivr's data API returns 400 for that and needs
+//      "@scope/name". Caught in use: npm_versions on @testing-library/dom
+//      failed, and npm_compat silently dropped its fix suggestion.
 
 import semver from "semver";
 import { HttpError, getJson, getText } from "./http.js";
@@ -36,6 +40,10 @@ const MAX_COMPAT = 25;
 // "@scope/name" -> "@scope%2Fname"; the registry accepts both, but this is the
 // documented form and survives proxies that normalise slashes.
 const enc = (name) => encodeURIComponent(name).replace(/^%40/, "@");
+
+// jsDelivr's data API is the opposite: it 400s on "@scope%2Fname" and wants the
+// slash raw. Encode each segment, keep the separator.
+const jsd = (name) => name.split("/").map(encodeURIComponent).join("/").replace(/^%40/, "@");
 
 /** Splits "name@spec" where name may be scoped ("@scope/name@1.2.3"). */
 export function parseSpec(input) {
@@ -73,7 +81,7 @@ export async function resolvePackage(name) {
 
 /** Every published version, newest first (semver order, not upload order). */
 async function listVersions(name) {
-  const data = await getJson(`${JSD_DATA}/${enc(name)}`);
+  const data = await getJson(`${JSD_DATA}/${jsd(name)}`);
   return (data.versions || [])
     .map((v) => (typeof v === "string" ? v : v.version))
     .filter((v) => semver.valid(v))
@@ -350,7 +358,7 @@ export const NPM_TOOLS = {
     async run({ name, version, filter }) {
       const { name: real, tags } = await resolvePackage(name);
       const { version: v } = await pickVersion(real, tags, version);
-      const data = await getJson(`${JSD_DATA}/${enc(real)}@${v}?structure=flat`);
+      const data = await getJson(`${JSD_DATA}/${jsd(real)}@${v}?structure=flat`);
       let files = data.files || [];
       if (filter) files = files.filter((f) => f.name.includes(filter));
       if (!files.length) return `${real}@${v} has no files${filter ? ` matching "${filter}"` : ""}.`;
