@@ -1,7 +1,11 @@
-// cdnjs MCP server — remote, Streamable HTTP, Cloudflare Workers.
+// Package-lookup MCP server — remote, Streamable HTTP, Cloudflare Workers.
 //
-// A thin read-only proxy over https://api.cdnjs.com. The API is public and
+// Read-only proxies over cdnjs (this file), the npm registry and jsDelivr
+// (npm.js) and PyPI (pypi.js). Every upstream API is public and
 // unauthenticated, so this server holds no secrets and can only read.
+//
+// The notes below are about the cdnjs tools; npm.js and pypi.js document
+// their own traps.
 //
 // It is not a mirror. cdnjs hosts ~4,600 libraries and the API answers "what
 // exists" better than any file could. What this adds is the three things the
@@ -23,6 +27,9 @@
 //      consistent regardless.
 //   3. A pinned URL needs name + version + filename, which lives three
 //      requests deep. Tools return ready-to-paste URLs with SRI hashes.
+
+import { NPM_TOOLS } from "./npm.js";
+import { PYPI_TOOLS } from "./pypi.js";
 
 const API = "https://api.cdnjs.com";
 const CDN = "https://cdnjs.cloudflare.com/ajax/libs";
@@ -128,7 +135,7 @@ function pickDefaultFile(files, filename) {
 }
 
 // ── tools ───────────────────────────────────────────────────────────────────
-const TOOLS = {
+const CDNJS_TOOLS = {
   cdnjs_search: {
     description:
       "Search the ~4,600 libraries on cdnjs by name or keyword. Returns each " +
@@ -286,6 +293,8 @@ const TOOLS = {
   },
 };
 
+const TOOLS = { ...CDNJS_TOOLS, ...NPM_TOOLS, ...PYPI_TOOLS };
+
 // ── MCP (JSON-RPC 2.0 over Streamable HTTP) ─────────────────────────────────
 const rpcOk = (id, result) => ({ jsonrpc: "2.0", id, result });
 const rpcErr = (id, code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
@@ -298,14 +307,19 @@ async function handleRpc(msg) {
       return rpcOk(id, {
         protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: "cdnjs", version: "1.0.0" },
+        serverInfo: { name: "cdnjs", version: "1.1.0" },
         instructions:
-          "Read-only access to cdnjs (~4,600 front-end libraries). Use " +
-          "cdnjs_search to find a library's canonical name, cdnjs_library for " +
-          "its current version and a pinned URL, cdnjs_versions to choose a " +
-          "version, cdnjs_files for exact filenames and SRI hashes. Always " +
-          "reference an exact version in HTML; never a bare name or major-only " +
-          "range.",
+          "Read-only package lookups. cdnjs_* covers the ~4,600 libraries on " +
+          "cdnjs, for <script> tags: cdnjs_search for a canonical name, " +
+          "cdnjs_library for the current version and a pinned URL, " +
+          "cdnjs_versions to choose a version, cdnjs_files for filenames and " +
+          "SRI hashes. npm_* covers anything installed with npm/pnpm/yarn: " +
+          "npm_package for one package (latest, peers, engines), npm_versions " +
+          "for the highest version in a range, npm_compat to check a set of " +
+          "pins against each other's peerDependencies before installing. " +
+          "jsdelivr_files gives pinned CDN URLs for any npm file cdnjs lacks " +
+          "(e.g. three.js add-ons). pypi_package covers Python projects. " +
+          "Always pin exact versions; never a bare name or major-only range.",
       });
     }
     case "ping":

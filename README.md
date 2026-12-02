@@ -1,16 +1,18 @@
 # cdnjs-mcp
 
 An [MCP](https://modelcontextprotocol.io) server that gives an LLM live,
-read-only access to [cdnjs](https://cdnjs.com) — all ~4,600 front-end
+read-only package lookups: [cdnjs](https://cdnjs.com) (all ~4,600 front-end
 libraries, with canonical names, version histories, exact filenames and SRI
-hashes. Deploys to Cloudflare Workers.
+hashes), the [npm](https://www.npmjs.com) registry, [jsDelivr](https://www.jsdelivr.com)
+and [PyPI](https://pypi.org). Deploys to Cloudflare Workers.
 
 It exists so an assistant writing a `<script>` tag can **look up** the version
 instead of recalling one. A model's training data goes stale silently; a wrong
 pin either 404s or quietly serves something years old.
 
-> Unofficial. Not affiliated with, endorsed by, or operated by cdnjs or
-> Cloudflare. It is a third-party client for the public cdnjs API.
+> Unofficial. Not affiliated with, endorsed by, or operated by cdnjs,
+> Cloudflare, npm, jsDelivr or the PSF. It is a third-party client for their
+> public APIs.
 
 ## Tools
 
@@ -20,6 +22,22 @@ pin either 404s or quietly serves something years old.
 | `cdnjs_library` | Current version, license, homepage, and a pinned URL with its SRI hash |
 | `cdnjs_versions` | Which versions exist, newest first, prereleases hidden by default |
 | `cdnjs_files` | Exact filenames in a version, each with its SRI hash and full URL |
+| `npm_package` | One npm package as a bundler sees it: current version, license, engines, deprecation, peers (optional ones marked) |
+| `npm_versions` | npm versions newest first; with `range`, the highest version under a cap |
+| `npm_compat` | Do these pins work together? Peer conflicts, missing required peers, and the version that would fix each |
+| `jsdelivr_files` | Pinned jsDelivr URLs + SRI for any npm file cdnjs lacks, plus the import map its bare imports need |
+| `pypi_package` | One PyPI project: highest stable release, Python requirement, deps, yanked status, known vulnerabilities |
+
+### Why npm and PyPI too
+
+cdnjs answers "what goes in a `<script>` tag". A bundled app installs from npm,
+and most of its dependencies (`zod`, `zustand`, `@react-three/*`) aren't on
+cdnjs at all. The question that actually breaks those builds isn't "what's the
+latest version" but "do these versions work together", and that lives in
+`peerDependencies`. In one real project, the newest TypeScript (7.0.2) broke
+linting because `typescript-eslint` 8.74 peers `typescript <6.1.0`. That took
+several manual `npm view` calls to find. `npm_compat` reports it in one call,
+with `6.0.3` as the fix.
 
 ## Quick start
 
@@ -120,14 +138,47 @@ usually bad. Ordering of the raw array was fine for 15 of 20 libraries sampled,
 and the rest invert only deep in ancient history (jquery lists `1.2.3` before
 `1.7`).
 
+## The npm, jsDelivr and PyPI traps
+
+Same rule as above: each was verified against the live API on 2026-12-02 and
+has a test that fails without the handling.
+
+1. **npm names are case-sensitive too.** `registry.npmjs.org/React` is a 404.
+   Lookups fall back to search and take a case-insensitive exact match.
+2. **The version list is not the current version.** jsDelivr's list for vue
+   leads with `3.6.0-rc.17`; `dist-tags.latest` is `3.5.46`. The npm tools take
+   `dist-tags.latest` and hide prereleases by default.
+3. **Not every declared peer is required.** `@react-three/fiber` 9.8.2 declares
+   six peers (expo, expo-gl, expo-asset, expo-file-system, react-native,
+   react-dom), all marked optional in `peerDependenciesMeta`. A naive check
+   reports six missing peers for an ordinary web app. `npm_compat` skips
+   optional peers that aren't in the set and only counts them.
+4. **jsDelivr files can import other packages by bare name.**
+   `three/examples/jsm/controls/OrbitControls.js` imports from `'three'`, which
+   a browser can't resolve without an import map. `jsdelivr_files` reads small
+   result sets, ignores imports that only appear in doc comments (that file has
+   one), and maps a self-import to the **same version's** ES module build so
+   the page doesn't load two copies of three.js.
+5. **PyPI's full project JSON is huge.** `/pypi/numpy/json` is about 3.8 MB,
+   enough to strain a Worker's CPU budget. `pypi_package` reads the ~10 KB
+   release RSS feed instead, then the ~130 KB per-version JSON, which also
+   carries known vulnerabilities.
+6. **That RSS feed is in upload order, not version order.** Django's newest
+   upload is the `5.2.19` backport while the current release is `6.1.3`;
+   SQLAlchemy alternates 2.1.x and 2.0.x. Taking the first entry pins an old
+   line. The highest stable version is chosen instead.
+7. **PyPI names are normalised (PEP 503)**, so `camelot_py`, `Camelot.Py` and
+   `camelot-py` all resolve.
+
 ## Tests
 
 ```bash
 npm test
 ```
 
-23 checks against the **live** cdnjs API — protocol handshake, all four tools,
-each of the three traps, error handling, routing and CORS. No mocks, so an
+55 checks against the **live** cdnjs, npm, jsDelivr and PyPI APIs —
+protocol handshake, all nine tools, every trap above, error handling, routing
+and CORS. No mocks, so an
 upstream API change surfaces in the test run rather than in production. The
 tradeoff is that the suite needs network and can fail for reasons that aren't
 your fault.
@@ -135,6 +186,12 @@ your fault.
 Each trap-handler is **mutation-tested**. Remove the semver sort and the
 three.js ordering check fails; drop the prerelease filter and three vue checks
 fail; drop the case-insensitive resolution and five `Chart.js` checks fail.
+On the npm/PyPI side: treat optional peers as required and three checks fail;
+stop stripping comments before scanning imports and two fail; take the RSS
+feed's first entry and the Django check fails with `ours=5.2.19 pypi=6.1.3`;
+drop npm's search fallback and three fail; stop hiding npm prereleases and two
+fail; map `three` to `/+esm` instead of the pinned module build and one fails;
+narrow the extras filter and one fails.
 
 That mattered: the first version of this suite **passed** when the sort was
 deleted, because the check was reading `versions[0]` — which is newest anyway,
@@ -159,11 +216,16 @@ A single Worker, no bindings and no stored state. `POST /mcp` speaks JSON-RPC
 cached in-process for five minutes, which only collapses bursts inside one
 isolate — there is no shared cache to go stale.
 
-The cdnjs API is public, unauthenticated and read-only, so this server holds no
-credentials, needs no OAuth, and cannot write anything anywhere.
+All four upstream APIs are public, unauthenticated and read-only, so this
+server holds no credentials, needs no OAuth, and cannot write anything
+anywhere. The one runtime dependency is [`semver`](https://www.npmjs.com/package/semver),
+for npm range matching; wrangler bundles it.
 
 ```
-src/index.js     the whole server
+src/index.js     MCP transport, routing, and the cdnjs tools
+src/npm.js       npm registry + jsDelivr tools
+src/pypi.js      PyPI tool
+src/http.js      shared fetch with the 5-minute in-isolate cache
 test/local.mjs   the suite — runs the handler directly, no wrangler needed
 wrangler.toml    name, entrypoint, compatibility date. No bindings
 ```
@@ -174,7 +236,7 @@ Issues and pull requests welcome. Two asks: run `npm test` before opening a PR,
 and if you add handling for an upstream quirk, add a test that fails without it
 — this repo's whole premise is that unverified checks are worse than none.
 
-If the cdnjs API changes shape, the test suite is the place it will show up
+If an upstream API changes shape, the test suite is the place it will show up
 first.
 
 ## License

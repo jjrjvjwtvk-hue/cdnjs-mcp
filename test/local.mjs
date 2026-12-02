@@ -36,7 +36,11 @@ console.log("tools/list");
 {
   const r = await call({ jsonrpc: "2.0", id: 1, method: "tools/list" });
   const names = (r.json?.result?.tools || []).map((t) => t.name);
-  check("all four tools", names.length === 4, names.join(","));
+  const want = [
+    "cdnjs_search", "cdnjs_library", "cdnjs_versions", "cdnjs_files",
+    "npm_package", "npm_versions", "npm_compat", "jsdelivr_files", "pypi_package",
+  ];
+  check("all nine tools", want.every((n) => names.includes(n)) && names.length === want.length, names.join(","));
   check("each has an inputSchema", (r.json?.result?.tools || []).every((t) => t.inputSchema?.type === "object"));
 }
 
@@ -132,6 +136,137 @@ console.log("routing");
   check("GET /mcp -> 405", wrong.status === 405);
   const opt = await worker.fetch(new Request("https://x/mcp", { method: "OPTIONS" }));
   check("OPTIONS -> 204 + CORS", opt.status === 204 && opt.headers.get("access-control-allow-origin") === "*");
+}
+
+// ── npm / jsDelivr / PyPI ───────────────────────────────────────────────────
+const text = (r) => r.json?.result?.content?.[0]?.text || "";
+
+console.log("NPM GOTCHA 1 — case-insensitive name resolution");
+{
+  const r = await tool("npm_package", { name: "React" });          // 404s on the raw registry
+  const t = text(r);
+  check("resolves React to react", t.includes("react@") && !r.json?.result?.isError, t.slice(0, 90));
+  check("says it corrected the name", t.includes("not the canonical name"));
+}
+
+console.log("NPM GOTCHA 2 — the version list is not the current version");
+{
+  // jsDelivr's raw list for vue leads with an rc; dist-tags.latest is stable.
+  const r = await tool("npm_versions", { name: "vue", limit: 5 });
+  const t = text(r);
+  const latest = (t.match(/dist-tags\.latest is (.+)\.$/m) || [])[1];
+  const rows = t.split("\n").filter((l) => /^\d+\.\d+\.\d+/.test(l)).map((l) => l.split("  ")[0]);
+  check("reports dist-tags.latest", !!latest, t.slice(0, 80));
+  check("no prerelease in default output", !rows.some((v) => v.includes("-")), rows.join(" | "));
+  check("first row is dist-tags.latest", rows[0] === latest, `first=${rows[0]} latest=${latest}`);
+}
+
+console.log("npm_versions range — the highest version under a cap");
+{
+  const r = await tool("npm_versions", { name: "typescript", range: "<6.1.0", limit: 3 });
+  const t = text(r);
+  const best = (t.match(/Highest version satisfying "<6\.1\.0": (\S+)/) || [])[1] || "";
+  const [maj, min] = best.split(".").map(Number);
+  check("answers inside the range", maj === 6 && min === 0, `got "${best}"`);
+}
+
+console.log("npm_compat — peer conflict found, fix suggested");
+{
+  // Exact, immutable versions: typescript-eslint 8.74.0 peers typescript <6.1.0.
+  const r = await tool("npm_compat", { packages: ["typescript@7.0.2", "typescript-eslint@8.74.0", "eslint@10.16.0"] });
+  const t = text(r);
+  check("reports the conflict", /typescript-eslint@8\.74\.0 needs typescript >=4\.8\.4 <6\.1\.0, set has 7\.0\.2/.test(t), t);
+  const fix = (t.match(/Highest typescript that fits: (\d+\.\d+\.\d+)/) || [])[1] || "";
+  check("suggests a typescript below 6.1", /^6\.0\.\d+$/.test(fix), `fix="${fix}"`);
+
+  const ok = await tool("npm_compat", { packages: ["typescript@6.0.3", "typescript-eslint@8.74.0", "eslint@10.16.0"] });
+  check("6.0.3 passes", text(ok).includes("No peer conflicts"), text(ok));
+}
+
+console.log("NPM GOTCHA 3 — optional peers are not missing peers");
+{
+  // fiber 9.8.2 declares expo, expo-gl, expo-asset, expo-file-system,
+  // react-native and react-dom as peers, all optional. A web set must pass.
+  const r = await tool("npm_compat", {
+    packages: ["react@19.3.1", "three@0.187.0", "@react-three/fiber@9.8.2"],
+  });
+  const t = text(r);
+  check("no required peers reported missing", !t.includes("required peer(s) not in the set"), t);
+  check("optional peers counted as skipped", /\d+ optional peer\(s\) not in the set were skipped/.test(t));
+
+  // And a genuinely missing required peer IS reported: drei needs fiber.
+  const d = await tool("npm_compat", { packages: ["@react-three/drei@10.7.9"] });
+  check("missing required peer reported", /needs @react-three\/fiber/.test(text(d)), text(d).slice(0, 300));
+}
+
+console.log("NPM GOTCHA 4 — jsDelivr files with bare imports");
+{
+  const r = await tool("jsdelivr_files", { name: "three", version: "0.187.0", filter: "controls/OrbitControls.js" });
+  const t = text(r);
+  const url = "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/controls/OrbitControls.js";
+  check("gives the pinned URL", t.includes(url));
+  const sri = (t.match(/integrity="(sha256-[^"]+)"/) || [])[1];
+  const { createHash } = await import("node:crypto");
+  const body = Buffer.from(await (await fetch(url)).arrayBuffer());
+  check("SRI matches the served file", sri === `sha256-${createHash("sha256").update(body).digest("base64")}`, sri);
+  const bare = (t.match(/resolve on its own: (.+)\.$/m) || [])[1];
+  check("detects exactly the real bare import", bare === "three", `got "${bare}"`);
+  check("maps it to the same version's module build",
+    t.includes('"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js"'));
+}
+
+console.log("bareImports / splitSpecifier units");
+{
+  const { bareImports, splitSpecifier } = await import("../src/npm.js");
+  const src = [
+    "/** usage: import { X } from 'docs-only'; */",
+    "// import Y from 'also-docs'",
+    "import a from 'pkg-a';",
+    "import { b } from \"@scope/pkg-b/sub\";",
+    "export * from 'pkg-c';",
+    "const d = import('pkg-d');",
+    "import './side-effect.js';",
+    "import e from 'https://esm.sh/e';",
+    "const u = 'https://example.com/x'; import f from 'pkg-f';",
+  ].join("\n");
+  const got = bareImports(src).join(",");
+  check("finds real bare imports only", got === "@scope/pkg-b/sub,pkg-a,pkg-c,pkg-d,pkg-f", got);
+  const s = splitSpecifier("@scope/pkg/a/b");
+  check("splits scoped subpaths", s.pkg === "@scope/pkg" && s.sub === "/a/b", JSON.stringify(s));
+}
+
+console.log("PYPI GOTCHA 2 — RSS is upload order, not version order");
+{
+  // Django uploads backports (5.2.x) after the current line (6.x). The answer
+  // must match PyPI's own idea of the latest release, read live here.
+  const r = await tool("pypi_package", { name: "Django" });
+  const t = text(r);
+  const ours = (t.match(/^Django (\S+)/m) || [])[1];
+  const theirs = (await (await fetch("https://pypi.org/pypi/django/json")).json()).info.version;
+  check("matches PyPI's latest release", ours === theirs, `ours=${ours} pypi=${theirs}`);
+}
+
+console.log("PYPI GOTCHA 3 — PEP 503 names + extras filtering");
+{
+  const r = await tool("pypi_package", { name: "camelot_py" });
+  const t = text(r);
+  check("camelot_py resolves to camelot-py", t.startsWith("camelot-py "), t.slice(0, 60));
+  const depLines = t.split("\n").filter((l) => l.startsWith("  "));
+  check("extras-only deps are filtered", depLines.length > 0 && !depLines.some((l) => /\bextra\s*==/.test(l)),
+    depLines.filter((l) => /extra/.test(l)).join(" | "));
+}
+
+console.log("new-tool error handling");
+{
+  const n = await tool("npm_package", { name: "definitely-not-a-real-pkg-zzz-qq" });
+  check("npm unknown -> isError", n.json?.result?.isError === true);
+  check("npm explains case sensitivity", text(n).includes("case-sensitive"));
+  const v = await tool("npm_versions", { name: "react", range: "not a range!!" });
+  check("bad range -> isError", v.json?.result?.isError === true, text(v));
+  const p = await tool("pypi_package", { name: "definitely-not-a-real-pkg-zzz-qq" });
+  check("pypi unknown -> isError", p.json?.result?.isError === true, text(p));
+  const c = await tool("npm_compat", { packages: [] });
+  check("empty compat set -> isError", c.json?.result?.isError === true);
 }
 
 console.log(fails ? `\n${fails} CHECK(S) FAILED` : "\nall checks passed");
