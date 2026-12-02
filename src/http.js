@@ -29,4 +29,7 @@ async function get(url, accept, parse) {
 
 export const getJson = (url, accept = "application/json") => get(url, accept, (r) => r.json());
 
+/** Test hook: start from a cold cache. */
+export const clearCache = () => cache.clear();
+
 export const getText = (url, accept = "*/*") => get(url, accept, (r) => r.text());

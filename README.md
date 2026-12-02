@@ -171,7 +171,15 @@ has a test that fails without the handling.
    `@scope%2Fname`; jsDelivr's data API returns 400 for that and needs the raw
    slash. This one was caught in use: `npm_versions` on `@testing-library/dom`
    failed, and `npm_compat` silently dropped its fix suggestion.
-8. **PyPI names are normalised (PEP 503)**, so `camelot_py`, `Camelot.Py` and
+8. **The platform caps outbound requests per invocation** (50 on the Workers
+   free plan). `npm_compat` at its 25-package limit used two requests per
+   package, left nothing for fix lookups, and reported the failed lookups as
+   "No stable react satisfies it", a confident wrong answer. Now each package
+   costs one request (the registry resolves exact versions and dist-tags in
+   the manifest path, so the worst case uses 29), and a failed lookup is
+   reported as a failure, never as a fact. A test counts the requests on a cold
+   cache.
+9. **PyPI names are normalised (PEP 503)**, so `camelot_py`, `Camelot.Py` and
    `camelot-py` all resolve.
 
 ## Tests
@@ -180,7 +188,7 @@ has a test that fails without the handling.
 npm test
 ```
 
-58 checks against the **live** cdnjs, npm, jsDelivr and PyPI APIs —
+62 checks against the **live** cdnjs, npm, jsDelivr and PyPI APIs —
 protocol handshake, all nine tools, every trap above, error handling, routing
 and CORS. No mocks, so an
 upstream API change surfaces in the test run rather than in production. The
@@ -196,7 +204,8 @@ feed's first entry and the Django check fails with `ours=5.2.19 pypi=6.1.3`;
 drop npm's search fallback and three fail; stop hiding npm prereleases and two
 fail; map `three` to `/+esm` instead of the pinned module build and one fails;
 narrow the extras filter and one fails; encode scoped names for jsDelivr
-the registry's way and three fail.
+the registry's way and three fail; go back to two requests per package and the
+subrequest-budget check fails (54 used).
 
 That mattered: the first version of this suite **passed** when the sort was
 deleted, because the check was reading `versions[0]` — which is newest anyway,

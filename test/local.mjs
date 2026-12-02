@@ -226,6 +226,29 @@ console.log("NPM GOTCHA 5 — scoped names on jsDelivr");
   check("scoped jsdelivr_files works", !f.json?.result?.isError && text(f).includes("cdn.jsdelivr.net/npm/@react-three/fiber@9.8.2/package.json"), text(f).slice(0, 120));
 }
 
+console.log("NPM GOTCHA 6 — subrequest budget at the 25-package cap");
+{
+  // The Workers free plan allows 50 outbound requests per invocation, and
+  // Node has no such cap, so count them. Cold cache, worst case: 25 packages
+  // with conflicts that each need a fix lookup.
+  const { clearCache } = await import("../src/http.js");
+  clearCache();
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (...a) => { calls++; return realFetch(...a); };
+  const P = ["react@18.3.1","react-dom@18.3.1","@react-three/fiber@9.8.2","@react-three/drei@10.7.9","three@0.187.0",
+    "typescript@7.0.2","typescript-eslint@8.74.0","eslint@10.16.0","@eslint/js@10.0.1","eslint-plugin-react-hooks@7.1.1",
+    "globals@17.15.0","prettier@3.10.1","vite@8.4.0","@vitejs/plugin-react@6.3.0","vitest@5.1.2","zod@4.6.7","zustand@5.1.0",
+    "@testing-library/react@16.3.3","jsdom@31.0.1","@types/react@19.3.3","@types/react-dom@19.3.0","@types/three@0.187.0",
+    "@types/node@22.20.7","@playwright/test@1.65.2","jspdf@4.2.1"];
+  let t = "";
+  try { t = text(await tool("npm_compat", { packages: P })); } finally { globalThis.fetch = realFetch; }
+  check(`stays within 50 subrequests (used ${calls})`, calls <= 50, `used ${calls}`);
+  check("react fix is a real 19.x", /needs react >=19 <19\.4, set has 18\.3\.1\. Highest react that fits: 19\.3\.\d+\./.test(t), t.split("\n").filter((l) => l.includes("needs react ")).join(" | "));
+  check("typescript fix is 6.0.x", /Highest typescript that fits: 6\.0\.\d+\./.test(t));
+  check("never claims 'No stable' for a peer that has versions", !/No stable (react|react-dom|typescript) satisfies/.test(t), t);
+}
+
 console.log("bareImports / splitSpecifier units");
 {
   const { bareImports, splitSpecifier } = await import("../src/npm.js");

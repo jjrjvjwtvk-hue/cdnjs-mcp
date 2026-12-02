@@ -27,6 +27,13 @@
 //      "@scope%2Fname"; jsDelivr's data API returns 400 for that and needs
 //      "@scope/name". Caught in use: npm_versions on @testing-library/dom
 //      failed, and npm_compat silently dropped its fix suggestion.
+//   6. The platform caps outbound requests per invocation (50 on the
+//      Workers free plan). npm_compat at its 25-package limit used 2 per
+//      package (dist-tags, then manifest), leaving nothing for fix lookups,
+//      and the failed lookups were reported as "No stable react satisfies
+//      it" — a confident wrong answer. Now: one request per package (the
+//      registry resolves exact versions and dist-tags in the manifest path),
+//      and a lookup that fails is reported as a failure, never as a fact.
 
 import semver from "semver";
 import { HttpError, getJson, getText } from "./http.js";
@@ -105,7 +112,30 @@ async function pickVersion(name, tags, spec) {
   return { version: best, how: `highest version satisfying "${spec}"` };
 }
 
-const manifest = (name, version) => getJson(`${REGISTRY}/${enc(name)}/${version}`);
+const manifest = (name, version) => getJson(`${REGISTRY}/${enc(name)}/${encodeURIComponent(version)}`);
+
+/**
+ * Resolves one spec to { name, version, how, m } in ONE request when it can:
+ * the registry's /<name>/<version-or-dist-tag> path returns the manifest
+ * directly. Ranges, unknown tags and wrong-case names fall back to the full
+ * resolvePackage + pickVersion path.
+ */
+async function resolveManifest(name, spec) {
+  const direct = !spec || semver.valid(spec) || !semver.validRange(spec);
+  if (direct) {
+    const target = !spec ? "latest" : semver.valid(spec) ? semver.clean(spec) : spec;
+    try {
+      const m = await manifest(name, target);
+      const how = !spec ? "dist-tags.latest" : semver.valid(spec) ? "exact" : `dist-tag "${spec}"`;
+      return { name: m.name, version: m.version, how, m };
+    } catch (e) {
+      if (e.status !== 404) throw e;
+    }
+  }
+  const { name: real, tags } = await resolvePackage(name);
+  const { version, how } = await pickVersion(real, tags, spec);
+  return { name: real, version, how, m: await manifest(real, version) };
+}
 
 function peersOf(m) {
   const meta = m.peerDependenciesMeta || {};
@@ -271,9 +301,7 @@ export const NPM_TOOLS = {
       const resolved = await Promise.all(
         packages.map(async (input) => {
           const { name, spec } = parseSpec(input);
-          const { name: real, tags } = await resolvePackage(name);
-          const { version, how } = await pickVersion(real, tags, spec);
-          const m = await manifest(real, version);
+          const { name: real, version, how, m } = await resolveManifest(name, spec);
           return { input, name: real, version, how, peers: peersOf(m) };
         })
       );
@@ -295,16 +323,24 @@ export const NPM_TOOLS = {
       }
 
       // For each problem, find the highest stable version that would fix it.
+      // A failed lookup must never read as "no version exists".
       const fixFor = async (peer, range) => {
         try {
-          return semver.maxSatisfying(
+          const best = semver.maxSatisfying(
             (await listVersions(peer)).filter((v) => !semver.prerelease(v)),
             range
           );
-        } catch {
-          return null;
+          return { best };
+        } catch (e) {
+          return { error: e.message };
         }
       };
+      const fixText = (peer, f, label) =>
+        f.error
+          ? ` (Couldn't look up ${peer} versions: ${f.error}. Check with npm_versions.)`
+          : f.best
+            ? ` ${label}: ${f.best}.`
+            : ` No stable ${peer} satisfies it.`;
       for (const c of conflicts) c.fix = await fixFor(c.peer, c.range);
       for (const m of missing) m.fix = await fixFor(m.peer, m.range);
 
@@ -319,7 +355,7 @@ export const NPM_TOOLS = {
         for (const c of conflicts) {
           out.push(
             `  ${c.from.name}@${c.from.version} needs ${c.peer} ${c.range}, set has ${c.have}.` +
-              (c.fix ? ` Highest ${c.peer} that fits: ${c.fix}.` : ` No stable ${c.peer} satisfies it.`)
+              fixText(c.peer, c.fix, `Highest ${c.peer} that fits`)
           );
         }
         out.push("");
@@ -329,7 +365,7 @@ export const NPM_TOOLS = {
         for (const m of missing) {
           out.push(
             `  ${m.from.name}@${m.from.version} needs ${m.peer} ${m.range}.` +
-              (m.fix ? ` Highest that fits: ${m.fix}.` : "")
+              fixText(m.peer, m.fix, "Highest that fits")
           );
         }
         out.push("");
